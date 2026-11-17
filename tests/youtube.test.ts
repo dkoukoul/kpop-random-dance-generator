@@ -139,6 +139,32 @@ describe('downloadSegment', () => {
     expect(clients).toEqual(['default', 'web_embedded', 'tv_embedded', 'mweb']);
   });
 
+  const clientsTried = () => ytdlpCalls().map((c) => c.match(/player_client=(\S+)/)?.[1] ?? 'default');
+
+  test('after retrying a bot check, tries the other player clients once each', async () => {
+    const out = join(outDir, 'bot.mp3');
+    await downloadSegment('https://www.youtube.com/watch?v=botcheck', '0:00', '0:05', out);
+    expect(existsSync(out)).toBe(true);
+    // Three tries on the default client, then the embedded client gets through.
+    expect(clientsTried()).toEqual(['default', 'default', 'default', 'web_embedded']);
+  });
+
+  test('gives up on a bot check that every client gets, without retrying each', async () => {
+    const out = join(outDir, 'bot-always.mp3');
+    await expect(
+      downloadSegment('https://www.youtube.com/watch?v=allbots', '0:00', '0:05', out),
+    ).rejects.toThrow(/not a bot/);
+    expect(clientsTried()).toEqual(['default', 'default', 'default', 'web_embedded', 'tv_embedded', 'mweb']);
+  });
+
+  test('reports the bot check, not a fallback client\'s own error', async () => {
+    const out = join(outDir, 'bot-embed.mp3');
+    await expect(
+      downloadSegment('https://www.youtube.com/watch?v=botembed', '0:00', '0:05', out),
+    ).rejects.toThrow(/not a bot/);
+    expect(clientsTried()).toEqual(['default', 'default', 'default', 'web_embedded', 'tv_embedded', 'mweb']);
+  });
+
   test('throws the 403 once every player client has been tried', async () => {
     const out = join(outDir, 'blocked.mp3');
     await expect(

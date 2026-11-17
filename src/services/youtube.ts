@@ -1,3 +1,4 @@
+import { watchdog, isBotCheckError } from './watchdog';
 import { spawn } from 'child_process';
 import { unlink } from 'fs/promises';
 import type { VideoInfo } from '../types';
@@ -115,6 +116,7 @@ export async function getVideoInfo(url: string): Promise<VideoInfo> {
     return result;
   } catch (e) {
     const errorMessage = e instanceof Error ? e.message : String(e);
+    watchdog.youtubeError(errorMessage);
     console.error('❌ Failed to fetch/parse video info:', errorMessage);
     console.error('Full error:', e);
     throw new Error(`Failed to fetch video info: ${errorMessage}`);
@@ -196,6 +198,7 @@ export async function searchVideos(query: string, limit: number = 20): Promise<V
     return results;
 
   } catch (error) {
+    watchdog.youtubeError(error instanceof Error ? error.message : String(error));
     console.error('❌ Bun.spawn search error:', error);
     throw error;
   }
@@ -213,6 +216,9 @@ const DOWNLOAD_TIMEOUT_MS = 4 * 60 * 1000;
 // repeated timeouts could chain into tens of minutes on a single song.
 const SEGMENT_BUDGET_MS = 8 * 60 * 1000;
 
+// Wait before retrying a transient error: this, then twice this. Tests shrink it.
+const RETRY_BACKOFF_MS = Number(process.env.YTDLP_RETRY_BACKOFF_MS) || 5000;
+
 // YouTube periodically breaks extraction for whichever player client yt-dlp
 // picks by default (the default client's media URLs start returning 403).
 // Trying a couple of alternates keeps downloads working during the window
@@ -222,6 +228,8 @@ const PLAYER_CLIENT_FALLBACKS: (string | null)[] = [null, 'web_embedded', 'tv_em
 
 // YouTube's anti-bot challenge and its own rate-limit cooldown are transient -
 // a short backoff and retry often succeeds where an immediate retry wouldn't.
+export { isBotCheckError };
+
 export function isTransientYoutubeError(message: string): boolean {
   return /sign in to confirm you.?re not a bot/i.test(message) ||
     /rate-limited by youtube/i.test(message) ||
@@ -264,13 +272,16 @@ export async function downloadSegment(
   maxRetries: number = 2
 ): Promise<void> {
   let lastError: Error = new Error('Download failed');
+  // Once YouTube has bot-checked this song, that is the real reason it
+  // failed, even if a fallback client then fails differently.
+  let botError: Error | null = null;
   const deadline = Date.now() + SEGMENT_BUDGET_MS;
 
   for (const playerClient of PLAYER_CLIENT_FALLBACKS) {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (Date.now() >= deadline) {
         console.warn(`⌛ Giving up on ${url} after ${SEGMENT_BUDGET_MS / 60000} minutes`);
-        throw lastError;
+        throw botError ?? lastError;
       }
 
       try {
@@ -282,26 +293,35 @@ export async function downloadSegment(
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
 
-        if (isTransientYoutubeError(lastError.message) && attempt < maxRetries && Date.now() + 5000 * (attempt + 1) < deadline) {
-          const backoffMs = 5000 * (attempt + 1);
+        // A bot check is retried on the default client only. If it persists,
+        // each fallback client gets one quick try: the embedded clients are
+        // sometimes let through, and retrying them all would cost minutes
+        // per song while YouTube blocks the server.
+        const botCheck = isBotCheckError(lastError.message);
+        if (botCheck) botError ??= lastError;
+        if (isTransientYoutubeError(lastError.message) && (!botCheck || playerClient === null) &&
+            attempt < maxRetries && Date.now() + RETRY_BACKOFF_MS * (attempt + 1) < deadline) {
+          const backoffMs = RETRY_BACKOFF_MS * (attempt + 1);
           console.warn(`⏳ Transient YouTube error for ${url}, retrying in ${backoffMs / 1000}s (attempt ${attempt + 1}/${maxRetries})`);
           await sleep(backoffMs);
           continue;
         }
 
-        if (isClientBlockedError(lastError.message)) {
+        if (isClientBlockedError(lastError.message) || botCheck) {
           console.warn(`🔁 Player client "${playerClient ?? 'default'}" blocked for ${url}, trying next client`);
-        } else {
+        } else if (!botError) {
           // Genuinely unavailable video (private, deleted, geo-blocked):
           // no client or retry will help.
           throw lastError;
         }
+        // (After a bot check, a fallback client failing for its own reasons,
+        // such as embedding being disabled, just moves on to the next one.)
         break;
       }
     }
   }
 
-  throw lastError;
+  throw botError ?? lastError;
 }
 
 function attemptDownloadSegment(

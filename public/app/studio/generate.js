@@ -3,6 +3,8 @@
  * the ready card (Download MP3, the setlist with start times, skipped songs).
  *
  * The running job is remembered in this browser, so a reload picks it up.
+ * A finished one too, for a few hours, so a reload doesn't lose the Download
+ * button while the MP3 is still on the server.
  * A failed status check is retried; only a job the server no longer knows
  * (after a restart) or a real failure ends it.
  */
@@ -19,6 +21,9 @@ const JOB_KEY = "kpopgen:studioJob";
 const POLL_MS = 1500;
 const RETRIES = [2000, 4000, 8000, 16000];
 const RESUME_MAX_MS = 2 * 60 * 60 * 1000;
+// The server keeps a finished MP3 for at least an hour; the download checks it is still there.
+const FINISHED_MAX_MS = 6 * 60 * 60 * 1000;
+const GONE_MESSAGE = "This mix is no longer on our server (mixes are kept for about an hour). Your setlist is still here, so just generate it again.";
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 function remember(job) {
@@ -38,7 +43,8 @@ function forget() {
 function recall() {
   try {
     const job = JSON.parse(localStorage.getItem(JOB_KEY));
-    if (job && job.jobId && Date.now() - job.startedAt < RESUME_MAX_MS) return job;
+    const fresh = job?.completedAt ? Date.now() - job.completedAt < FINISHED_MAX_MS : Date.now() - job?.startedAt < RESUME_MAX_MS;
+    if (job && job.jobId && fresh) return job;
   } catch {
     // damaged entry
   }
@@ -171,7 +177,8 @@ export function initGenerate({ setlist, view, onState = () => {} }) {
     polling = false;
     if (status.status === "complete") {
       const finished = job;
-      end();
+      clearTimeout(timer);
+      rememberFinished(finished);
       showReady(finished, status);
       return;
     }
@@ -184,13 +191,51 @@ export function initGenerate({ setlist, view, onState = () => {} }) {
     timer = setTimeout(poll, POLL_MS);
   }
 
+  // Keep the finished mix (only if the saved job is this tab's), so a reload can show it again.
+  function rememberFinished(finished) {
+    const saved = recall();
+    if (saved && saved.jobId === finished.jobId) remember({ ...saved, completedAt: Date.now() });
+  }
+
+  /**
+   * Download a file of a finished mix, checking first that the server still has it:
+   * otherwise the browser only says "Failed - No file". Only a clear "gone"
+   * (404/410) stops the download; if the check itself fails, try anyway.
+   */
+  function checkedDownload(link, jobId, onDownload = () => {}) {
+    link.addEventListener("click", async (event) => {
+      event.preventDefault();
+      if (link.getAttribute("aria-busy") === "true") return;
+      const label = link.firstChild;
+      const original = label.textContent;
+      link.setAttribute("aria-busy", "true");
+      label.textContent = "Checking…";
+      let gone = false;
+      try {
+        const res = await fetch(link.href, { method: "HEAD", cache: "no-store", signal: AbortSignal.timeout(8000) });
+        gone = res.status === 404 || res.status === 410;
+      } catch {
+        // offline or blocked: let the browser try and report it
+      }
+      link.removeAttribute("aria-busy");
+      label.textContent = original;
+      if (gone) {
+        forgetMine(jobId);
+        showFailed(GONE_MESSAGE, { head: "MIX NO LONGER AVAILABLE", retryLabel: "Generate again" });
+        return;
+      }
+      onDownload();
+      window.location.href = link.href;
+    });
+  }
+
   function end() {
     clearTimeout(timer);
     if (job) forgetMine(job.jobId);
   }
 
   /* ----- ready ----- */
-  function showReady(finished, status) {
+  function showReady(finished, status, { restored = false } = {}) {
     job = null;
     lastSaid = "";
     onState({ state: "ready", jobId: finished.jobId });
@@ -205,22 +250,26 @@ export function initGenerate({ setlist, view, onState = () => {} }) {
       "Download MP3",
       finished.runtime ? el("span", { class: "mono", text: ` · ${clock(finished.runtime)}` }) : null);
     if (!reducedMotion()) download.classList.add("sweep");
-    download.addEventListener("click", () => trackEvent("download_mix", { ui: "studio" }));
+    checkedDownload(download, finished.jobId, () => trackEvent("download_mix", { ui: "studio" }));
+    const setlistLink = status.setlistFilename
+      ? el("a", { class: "btn ready-setlist", href: `/api/download-setlist/${finished.jobId}`, download: "", text: "Download setlist with start times" })
+      : null;
+    if (setlistLink) checkedDownload(setlistLink, finished.jobId);
+    const botSkipped = skipped.some((f) => /not a bot|bot check/i.test(String(f.reason || "")));
 
     area.replaceChildren(
       el("div", { class: "ready" },
         el("p", { class: "ready-head mono", text: "✓ YOUR MIX IS READY" }),
         download,
-        status.setlistFilename
-          ? el("a", { class: "btn ready-setlist", href: `/api/download-setlist/${finished.jobId}`, download: "", text: "Download setlist with start times" })
-          : null,
+        setlistLink,
         skipped.length
           ? el("div", { class: "ready-skipped" },
               el("p", { text: `${skipped.length} song${skipped.length === 1 ? " was" : "s were"} skipped:` }),
-              el("ul", {}, ...skipped.map((f) => el("li", {}, el("strong", { text: f.title || "A song" }), ` (${shortReason(f.reason)})`))))
+              el("ul", {}, ...skipped.map((f) => el("li", {}, el("strong", { text: f.title || "A song" }), ` (${shortReason(f.reason)})`))),
+              botSkipped ? el("p", { text: "Try again in about an hour to include them." }) : null)
           : null,
         changed ? el("p", { class: "ready-note", text: songsChanged ? "Your setlist changed since this mix was made." : "Your mix settings changed since this mix was made." }) : null,
-        el("button", { type: "button", class: "link-btn ready-again", text: changed ? "Generate again with your changes" : "Edit and generate again", onclick: () => { view.setDone([]); setIdle(); button.focus(); } }),
+        el("button", { type: "button", class: "link-btn ready-again", text: changed ? "Generate again with your changes" : "Edit and generate again", onclick: () => { forgetMine(finished.jobId); view.setDone([]); setIdle(); button.focus(); } }),
         readyShopLine(setlist.songs),
         el("p", { class: "ready-kofi" },
           "Saved you an hour in Audacity? The tool stays free. ",
@@ -230,6 +279,7 @@ export function initGenerate({ setlist, view, onState = () => {} }) {
       ),
     );
     view.setDone(finished.ids ? finished.ids.filter((_, i) => status.songs?.[i]?.state === "done") : []);
+    if (restored) return; // a page load: no toast, no jumping to the button
     toast(skipped.length ? `Your mix is ready. ${skipped.length} song${skipped.length === 1 ? " was" : "s were"} skipped.` : "Your mix is ready to download");
     download.focus({ preventScroll: true });
     download.scrollIntoView({ block: "nearest" });
@@ -239,22 +289,23 @@ export function initGenerate({ setlist, view, onState = () => {} }) {
     const r = String(reason || "");
     if (/unavailable|removed|private/i.test(r)) return "video unavailable";
     if (/not a youtube/i.test(r)) return "not a YouTube link";
+    if (/not a bot|bot check/i.test(r)) return "YouTube blocked it, try again later";
     if (/403|forbidden/i.test(r)) return "YouTube refused the download";
     return "couldn't download";
   };
 
   /* ----- failed ----- */
-  function showFailed(message) {
+  function showFailed(message, { head = "GENERATION FAILED", retryLabel = "Try again" } = {}) {
     job = null;
     lastSaid = "";
     onState({ state: "failed" });
     button.hidden = true;
     why.hidden = true;
     view.setDone([]);
-    const retry = el("button", { type: "button", class: "generate-btn", text: "Try again", onclick: () => { setIdle(); button.click(); } });
+    const retry = el("button", { type: "button", class: "generate-btn", text: retryLabel, onclick: () => { setIdle(); button.click(); } });
     area.replaceChildren(
       el("div", { class: "gen-failed", role: "alert" },
-        el("p", { class: "gen-failed-head mono", text: "GENERATION FAILED" }),
+        el("p", { class: "gen-failed-head mono", text: head }),
         el("p", { text: plainError(message) }),
       ),
       retry,
@@ -267,7 +318,9 @@ export function initGenerate({ setlist, view, onState = () => {} }) {
 
   /* ----- a job from before a reload ----- */
   const previous = recall();
-  if (previous) {
+  if (previous?.completedAt) {
+    restoreFinished(previous);
+  } else if (previous) {
     // The song ids of the old page are gone. Match the ✓ marks by position,
     // but only if the setlist is still the one that was sent.
     job = { ...previous, ids: previous.signature === signature(setlist.songs) ? setlist.songs.map((s) => s.id) : [] };
@@ -275,6 +328,24 @@ export function initGenerate({ setlist, view, onState = () => {} }) {
     showRunning({ status: "processing", songs: (previous.titles || []).map(() => ({ state: "waiting" })), startedAt: job.startedAt });
     poll();
   }
+  // A finished mix from before a reload: show it again only if the server
+  // still has it. If not, forget it quietly; nobody asked about it yet.
+  async function restoreFinished(saved) {
+    let status;
+    try {
+      status = await request(`/api/status/${saved.jobId}`, { timeoutMs: 15000 });
+      const head = await fetch(`/api/download/${saved.jobId}`, { method: "HEAD", cache: "no-store", signal: AbortSignal.timeout(8000) });
+      if (status.status !== "complete" || head.status === 404 || head.status === 410) throw Object.assign(new Error("gone"), { status: 404 });
+      if (!head.ok) return; // server trouble: keep it for the next visit
+    } catch (error) {
+      if (error.status === 404 || error.status === 410) forgetMine(saved.jobId);
+      return;
+    }
+    if (job) return; // a new mix was started meanwhile
+    const ids = saved.signature === signature(setlist.songs) ? setlist.songs.map((s) => s.id) : [];
+    showReady({ ...saved, ids }, status, { restored: true });
+  }
+
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && job && !polling) poll();
   });

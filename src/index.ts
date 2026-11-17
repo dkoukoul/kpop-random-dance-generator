@@ -5,6 +5,7 @@ import api from './routes/api';
 import { startYtdlpAutoUpdate } from './services/ytdlp-updater';
 import { startCacheCleanup } from './services/cache';
 import { maintenance } from './middleware/maintenance';
+import { watchdog } from './services/watchdog';
 
 const app = new Hono();
 
@@ -40,6 +41,9 @@ startYtdlpAutoUpdate();
 
 // Expired YouTube lookups were never deleted; purge them daily.
 startCacheCleanup();
+
+// Telegram alerts when YouTube blocks downloads, mixes fail or get stuck.
+watchdog.start();
 
 // Must run first: when MAINTENANCE_MODE=true it answers most requests itself.
 app.use('/*', maintenance());

@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { rmSync } from 'fs';
 import { join } from 'path';
-import api, { countdownChoice, fadeOutChoice, pruneJobs } from '../src/routes/api';
+import api, { BOT_BLOCKED_MESSAGE, BOT_CHECKS_BEFORE_GIVING_UP, countdownChoice, fadeOutChoice, pruneJobs } from '../src/routes/api';
 import { getStats, logGeneration } from '../src/services/analytics';
 import { audioDuration, resetFakeYtdlp, ytdlpCalls } from './helpers';
 
@@ -103,6 +103,32 @@ describe('mix generation flow', () => {
       songs: [{ state: 'skipped' }],
     });
     expect((await api.request(`/download/${jobId}`)).status).toBe(404);
+  }, 30_000);
+
+  test('stops early with a clear error when YouTube bot-checks every song', async () => {
+    const songs = [1, 2, 3, 4, 5].map((n) => segment(`allbots${n}`));
+    const job = await waitForJob(await startJob(songs));
+    expect(job.status).toBe('error');
+    expect(job.error).toBe(BOT_BLOCKED_MESSAGE);
+    // Gave up after BOT_CHECKS_BEFORE_GIVING_UP songs instead of trying all five.
+    expect(job.songs.map((s: any) => s.state)).toEqual(['skipped', 'skipped', 'skipped', 'waiting', 'waiting']);
+    expect(BOT_CHECKS_BEFORE_GIVING_UP).toBe(3);
+  }, 30_000);
+
+  test('keeps going past bot checks once a song has downloaded', async () => {
+    const songs = [segment('ok-first'), ...[1, 2, 3].map((n) => segment(`allbots${n}`))];
+    const job = await waitForJob(await startJob(songs));
+    expect(job.status).toBe('complete');
+    expect(job.failedSegments).toHaveLength(3);
+  }, 30_000);
+
+  test('answers HEAD for a finished mix without sending it', async () => {
+    const jobId = await startJob([segment('ok-head')]);
+    await waitForJob(jobId);
+    const res = await api.request(`/download/${jobId}`, { method: 'HEAD' });
+    expect(res.status).toBe(200);
+    expect(Number(res.headers.get('Content-Length'))).toBeGreaterThan(10_000);
+    expect((await res.arrayBuffer()).byteLength).toBe(0);
   }, 30_000);
 
   test('logs the mix for analytics', async () => {

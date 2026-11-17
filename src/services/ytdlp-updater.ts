@@ -7,6 +7,8 @@
  * turns that from a silent outage into a non-event.
  */
 
+import { watchdog } from './watchdog';
+
 const YTDLP_PATH = process.env.YTDLP_PATH || 'yt-dlp';
 const UPDATE_INTERVAL_MS = 12 * 60 * 60 * 1000; // twice a day
 
@@ -68,10 +70,12 @@ export async function updateYtdlp(): Promise<boolean> {
     if (code !== 0) {
       lastUpdateError = out || `yt-dlp -U exited with code ${code}`;
       console.error(`⚠️ yt-dlp self-update failed: ${lastUpdateError}`);
+      watchdog.ytdlpUpdateFailed(lastUpdateError);
       return false;
     }
 
     lastUpdateError = null;
+    watchdog.ytdlpUpdated();
     const after = await readYtdlpVersion();
 
     if (after && before && after !== before) {
@@ -83,6 +87,7 @@ export async function updateYtdlp(): Promise<boolean> {
   } catch (e) {
     lastUpdateError = e instanceof Error ? e.message : String(e);
     console.error('⚠️ yt-dlp self-update errored:', lastUpdateError);
+    watchdog.ytdlpUpdateFailed(lastUpdateError);
     return false;
   } finally {
     updateInProgress = false;

@@ -65,12 +65,13 @@ export function lights(states, max = MAX_LIGHTS) {
 /** A yt-dlp / server error as one plain sentence. */
 export function plainError(message) {
   const m = String(message || "");
-  if (/all segments failed/i.test(m)) return "None of the songs could be downloaded. YouTube may be blocking downloads right now. Please try again in a few minutes.";
+  if (/blocking downloads|bot check|not a bot/i.test(m)) return "YouTube is temporarily blocking downloads from our server. Your setlist is saved. Please try again in about an hour.";
+  if (/all segments failed/i.test(m)) return "None of the songs could be downloaded. YouTube may be blocking downloads right now. Your setlist is saved. Please try again in about an hour.";
   if (/timed? ?out|took too long/i.test(m)) return "YouTube didn't answer in time. Your setlist is safe. Please try again in a minute.";
   if (/403|forbidden|sign in|bot/i.test(m)) return "YouTube refused the download. Please try again in a few minutes.";
   if (/ffmpeg/i.test(m)) return "Something went wrong while joining the songs. Please try again.";
   if (/youtube video link/i.test(m)) return m;
   // Our own messages (server restart, lost connection) are already plain.
-  if (/interrupted|lost touch/i.test(m)) return m;
+  if (/interrupted|lost touch|no longer on our server/i.test(m)) return m;
   return "Something went wrong while making your mix. Your setlist is safe. Please try again.";
 }

@@ -33,6 +33,8 @@ writeFileSync(join(dir, 'version'), '2026.01.01\n');
 
 process.env.YTDLP_PATH = wrapper;
 process.env.YTDLP_AUTO_UPDATE = 'false';
+// Retries after a bot check would otherwise wait 5 s and 10 s.
+process.env.YTDLP_RETRY_BACKOFF_MS = '10';
 process.env.FAKE_YTDLP_STATE = dir;
 
 process.env.ADMIN_USERNAME = 'test-admin';
@@ -41,6 +43,9 @@ process.env.ADMIN_PASSWORD = 'test-password';
 // Bun loads .env automatically; never let a test reach the real Resend account.
 delete process.env.RESEND_API_KEY;
 delete process.env.CONTACT_TO_EMAIL;
+// Nor the owner's Telegram.
+delete process.env.TELEGRAM_BOT_TOKEN;
+delete process.env.TELEGRAM_CHAT_ID;
 // Nor let the live site's maintenance switch leak into tests that expect it off.
 delete process.env.MAINTENANCE_MODE;
 delete process.env.MAINTENANCE_BYPASS_KEY;

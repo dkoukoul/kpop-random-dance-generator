@@ -16,6 +16,9 @@
 #                       ...unavailable...  fails like a deleted video
 #                       ...blocked...      fails like a 403 on every client
 #                       ...needs-mweb...   403 unless player_client=mweb
+#                       ...botembed...      bot check on default, "unavailable" on the others
+#                       ...allbots...       YouTube's bot check on every client
+#                       ...botcheck...     bot check unless player_client=web_embedded
 #                       anything else      copies $FAKE_YTDLP_AUDIO to the -o path
 #
 # A file's absence means the default.
@@ -68,6 +71,24 @@ case "$url" in
   *blocked*)
     echo "ERROR: unable to download video data: HTTP Error 403: Forbidden" >&2
     exit 1
+    ;;
+  *botembed*)
+    if [[ "$*" != *"player_client="* ]]; then
+      echo "ERROR: [youtube] $url: Sign in to confirm you’re not a bot. This helps protect our community." >&2
+    else
+      echo "ERROR: [youtube] $url: Video unavailable. Playback on other websites has been disabled by the video owner" >&2
+    fi
+    exit 1
+    ;;
+  *allbots*)
+    echo "ERROR: [youtube] $url: Sign in to confirm you’re not a bot. This helps protect our community." >&2
+    exit 1
+    ;;
+  *botcheck*)
+    if [[ "$*" != *"player_client=web_embedded"* ]]; then
+      echo "ERROR: [youtube] $url: Sign in to confirm you’re not a bot. This helps protect our community." >&2
+      exit 1
+    fi
     ;;
   *needs-mweb*)
     if [[ "$*" != *"player_client=mweb"* ]]; then

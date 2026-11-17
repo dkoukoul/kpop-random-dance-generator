@@ -10,6 +10,7 @@ import { concatenateWithCountdown, generateCountdownAudio, cleanupTempFiles, aud
 import { logVisit, logGeneration, getStats, getPopularCut, getTopSongs } from '../services/analytics';
 import { getYtdlpStatus, updateYtdlp } from '../services/ytdlp-updater';
 import { toYoutubeWatchUrl } from '../services/youtube-url';
+import { watchdog, isBotCheckError } from '../services/watchdog';
 
 const api = new Hono();
 
@@ -29,6 +30,13 @@ interface Job {
 
 // Generation jobs, in memory: a restart forgets them.
 const jobs = new Map<string, Job>();
+watchdog.watchJobs(() => jobs.entries());
+
+// While YouTube bot-checks the server every song fails the same way. After
+// this many in a row with nothing downloaded, stop instead of making the host
+// wait through the whole setlist.
+export const BOT_CHECKS_BEFORE_GIVING_UP = 3;
+export const BOT_BLOCKED_MESSAGE = 'YouTube is blocking downloads from our server right now (bot check)';
 
 function updateJob(jobId: string, patch: Partial<Job>): void {
   const job = jobs.get(jobId);
@@ -321,6 +329,7 @@ api.post('/generate', async (c) => {
   processGeneration(jobId, body.segments, countdownSeconds, fadeOutSeconds).catch((error) => {
     console.error('Generation error:', error);
     updateJob(jobId, { status: 'error', error: error.message });
+    watchdog.mix(false, error.message);
   });
   
   return c.json({ jobId });
@@ -360,14 +369,16 @@ api.get('/download/:jobId', async (c) => {
   }
   
   try {
-    const file = Bun.file(filePath);
     const fileStats = await stat(filePath);
-    
-    c.header('Content-Type', 'audio/mpeg');
-    c.header('Content-Disposition', `attachment; filename="random-dance-${jobId.slice(0, 8)}.mp3"`);
-    c.header('Content-Length', fileStats.size.toString());
-    
-    return c.body(await file.arrayBuffer());
+    // Streamed from disk rather than read into memory first; a HEAD request
+    // (the studio checks the mix is still there before downloading) reads nothing.
+    return new Response(Bun.file(filePath), {
+      headers: {
+        'Content-Type': 'audio/mpeg',
+        'Content-Disposition': `attachment; filename="random-dance-${jobId.slice(0, 8)}.mp3"`,
+        'Content-Length': fileStats.size.toString(),
+      },
+    });
   } catch (error) {
     console.error('Download error:', error);
     return c.json({ error: 'Failed to download file' }, 500);
@@ -470,6 +481,7 @@ async function processGeneration(jobId: string, segments: SongSegment[], countdo
   const segmentSeconds: number[] = [];
   const successfulSegments: SongSegment[] = [];
   const failedSegments: FailedSegment[] = [];
+  let botChecksInARow = 0;
 
   const skip = (index: number, failed: FailedSegment) => {
     failedSegments.push(failed);
@@ -529,19 +541,29 @@ async function processGeneration(jobId: string, segments: SongSegment[], countdo
             console.error(`Could not fade out "${segment.title}"; keeping the hard cut:`, error));
         }
         setSongState(jobId, i, 'done');
+        botChecksInARow = 0;
+        watchdog.song(true);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         console.error(`Skipping segment "${segment.title}" (${segment.youtubeUrl}):`, reason);
+        watchdog.song(false, reason);
         skip(i, {
           title: segment.title,
           youtubeUrl: segment.youtubeUrl,
           reason: extractErrorReason(reason),
           index: i,
         });
+        botChecksInARow = isBotCheckError(reason) ? botChecksInARow + 1 : 0;
+        if (segmentPaths.length === 0 && botChecksInARow >= BOT_CHECKS_BEFORE_GIVING_UP) {
+          throw new Error(BOT_BLOCKED_MESSAGE);
+        }
       }
     }
 
     if (segmentPaths.length === 0) {
+      if (failedSegments.length > 0 && failedSegments.every((f) => isBotCheckError(f.reason))) {
+        throw new Error(BOT_BLOCKED_MESSAGE);
+      }
       throw new Error('All segments failed to download');
     }
 
@@ -581,6 +603,7 @@ async function processGeneration(jobId: string, segments: SongSegment[], countdo
       setlistFilename,
       failedSegments: failedSegments.length > 0 ? failedSegments : undefined
     });
+    watchdog.mix(true);
     console.log(`Generation complete: ${outputFilename}${failedSegments.length > 0 ? `, ${failedSegments.length} segment(s) skipped` : ''}`);
 
   } catch (error) {
