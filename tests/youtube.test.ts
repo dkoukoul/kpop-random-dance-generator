@@ -5,6 +5,7 @@ import { join } from 'path';
 import {
   downloadSegment,
   formatSecondsToTime,
+  failureTtlSeconds,
   getVideoInfo,
   isClientBlockedError,
   isTransientYoutubeError,
@@ -254,13 +255,24 @@ describe('getVideoInfo', () => {
     expect(ytdlpCalls()).toHaveLength(2);
   });
 
-  test('does not cache a failed lookup', async () => {
+  test('remembers a failed lookup for a while instead of retrying it every time', async () => {
     const url = 'https://www.youtube.com/watch?v=failedInfo1';
     fakeYtdlpOutput('', { stderr: 'ERROR: Video unavailable', exitCode: 1 });
-    await expect(getVideoInfo(url)).rejects.toThrow();
+    await expect(getVideoInfo(url)).rejects.toThrow(/Video unavailable/);
     resetFakeYtdlp();
     fakeYtdlpOutput(JSON.stringify({ id: 'failedInfo1', title: 'Back', duration: 60 }));
-    expect((await getVideoInfo(url)).title).toBe('Back');
+    await expect(getVideoInfo(url)).rejects.toThrow(/Video unavailable/);
+    expect(ytdlpCalls()).toHaveLength(0);
+  });
+
+  test('keeps gone videos failed for 10 min, passing problems for 2 min', () => {
+    expect(failureTtlSeconds('ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader')).toBe(600);
+    expect(failureTtlSeconds('ERROR: [youtube] abc: Private video. Sign in if you\'ve been granted access')).toBe(600);
+    expect(failureTtlSeconds('yt-dlp timed out after 30s')).toBe(120);
+    expect(failureTtlSeconds('ERROR: Sign in to confirm you’re not a bot')).toBe(120);
+    expect(failureTtlSeconds('ERROR: unable to download video data: HTTP Error 403: Forbidden')).toBe(120);
+    // YouTube's rate limit says "unavailable" too, but passes.
+    expect(failureTtlSeconds("Video unavailable. This content isn't available, try again later.")).toBe(120);
   });
 
   test('passes the URL after `--` so it can never be read as a yt-dlp option', async () => {

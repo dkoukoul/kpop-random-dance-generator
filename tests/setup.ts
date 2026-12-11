@@ -35,6 +35,12 @@ process.env.YTDLP_PATH = wrapper;
 process.env.YTDLP_AUTO_UPDATE = 'false';
 // Retries after a bot check would otherwise wait 5 s and 10 s.
 process.env.YTDLP_RETRY_BACKOFF_MS = '10';
+// The yt-dlp limiter (ytdlp-limiter.ts) with small numbers, so tests can fill
+// it up and time out quickly: 3 at once, 4 waiting for up to 1 s, 2 s runs.
+process.env.YTDLP_MAX_CONCURRENT = '3';
+process.env.YTDLP_MAX_QUEUE = '4';
+process.env.YTDLP_MAX_QUEUE_WAIT_MS = '1000';
+process.env.YTDLP_LOOKUP_TIMEOUT_MS = '2000';
 process.env.FAKE_YTDLP_STATE = dir;
 
 process.env.ADMIN_USERNAME = 'test-admin';

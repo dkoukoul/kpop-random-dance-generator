@@ -15,6 +15,9 @@ export async function request(url, { method = "GET", body, timeoutMs = 20000 } =
     if (!res.ok) {
       const error = new Error((data && data.error) || `Request failed (${res.status})`);
       error.status = res.status;
+      // Seconds the server asks us to wait before trying again (503 when busy).
+      const retryAfter = Number(res.headers.get("Retry-After"));
+      if (retryAfter > 0) error.retryAfter = retryAfter;
       throw error;
     }
     return data;
@@ -24,6 +27,77 @@ export async function request(url, { method = "GET", body, timeoutMs = 20000 } =
   } finally {
     clearTimeout(timer);
   }
+}
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * request(), but a "server busy" answer (503) is waited out and tried again,
+ * as the server's Retry-After asks, until `maxWaitMs` has passed. `onBusy`
+ * is called before each wait, to show the user it's still coming; if it
+ * returns false, nobody wants the answer any more and we stop.
+ *
+ * @param {string} url
+ * @param {{ method?: string, body?: unknown, timeoutMs?: number }} [options]
+ * @param {{ maxWaitMs?: number, onBusy?: () => boolean | void }} [patience]
+ */
+export async function requestPatiently(url, options = {}, { maxWaitMs = 60000, onBusy } = {}) {
+  const started = Date.now();
+  for (;;) {
+    try {
+      return await request(url, options);
+    } catch (error) {
+      if (error.status !== 503) throw error;
+      // Capped, plus a little jitter so many tabs don't come back in step.
+      const delay = Math.min(error.retryAfter || 5, 30) * 1000 + Math.random() * 1000;
+      if (Date.now() - started + delay > maxWaitMs) throw error;
+      if (onBusy?.() === false) throw error;
+      await wait(delay);
+    }
+  }
+}
+
+/**
+ * Runs at most `size` jobs at once; the next starts only when one finishes.
+ * Jobs have a key, so a waiting job can be moved to the front later.
+ */
+export function createPool(size) {
+  const queue = [];
+  let active = 0;
+
+  function next() {
+    while (active < size && queue.length) {
+      const job = queue.shift();
+      active++;
+      Promise.resolve()
+        .then(job.run)
+        .then(job.resolve, job.reject)
+        .finally(() => {
+          active--;
+          next();
+        });
+    }
+  }
+
+  return {
+    /** Queue `run`; with `first`, ahead of everything waiting. */
+    add(key, run, { first = false } = {}) {
+      return new Promise((resolve, reject) => {
+        const job = { key, run, resolve, reject };
+        if (first) queue.unshift(job);
+        else queue.push(job);
+        next();
+      });
+    },
+    /** Move a job that is still waiting to the front. */
+    prioritize(key) {
+      const i = queue.findIndex((job) => job.key === key);
+      if (i > 0) queue.unshift(...queue.splice(i, 1));
+    },
+    get waiting() {
+      return queue.length;
+    },
+  };
 }
 
 export function trackVisit() {

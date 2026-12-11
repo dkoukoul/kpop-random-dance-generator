@@ -11,7 +11,10 @@
 #   -U                moves next-version over version if it exists;
 #                     an update-fail file makes it fail; a sleep file delays it
 #   search / info     prints the files stdout and stderr, exits with the
-#                     number in exit (default 0)
+#                     number in exit (default 0). A lookup-sleep file makes
+#                     it start `sleep <seconds>` as a child first (like the
+#                     deno helper real yt-dlp starts) and wait for it; the
+#                     child's PID is appended to children.log.
 #   download (-o)     behaviour depends on the URL:
 #                       ...unavailable...  fails like a deleted video
 #                       ...blocked...      fails like a 403 on every client
@@ -57,6 +60,11 @@ for arg in "$@"; do
 done
 
 if [ -z "$out" ]; then
+  if [ -f "$state/lookup-sleep" ]; then
+    sleep "$(cat "$state/lookup-sleep")" &
+    echo "$$ $!" >> "$state/children.log"
+    wait
+  fi
   [ -f "$state/stdout" ] && cat "$state/stdout"
   [ -f "$state/stderr" ] && cat "$state/stderr" >&2
   exit "$(cat "$state/exit" 2>/dev/null || echo 0)"

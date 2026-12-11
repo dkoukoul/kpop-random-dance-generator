@@ -64,7 +64,7 @@ export function heatPath(values) {
  * @param {object} opts
  * @param {ReturnType<import("./setlist.js").createSetlist>} opts.setlist
  * @param {Map<string, object>} opts.fullInfo   videoId -> info with heatmap
- * @param {(videoId: string) => Promise<object>} opts.lookUp
+ * @param {(videoId: string, opts?: { first?: boolean }) => Promise<object>} opts.lookUp
  * @param {(id: string, message: string) => void} opts.onLoadError
  */
 export function initEditor({ setlist, fullInfo, lookUp, onLoadError }) {
@@ -336,10 +336,12 @@ export function initEditor({ setlist, fullInfo, lookUp, onLoadError }) {
         void titleLine.offsetWidth;
         titleLine.classList.add("swap");
       }
-      if (!fullInfo.has(song.videoId)) lookUp(song.videoId).then(() => current && current.videoId === song.videoId && drawHeat()).catch(() => {});
-      // Get the next and previous songs ready, so switching is instant.
+      // Get the next and previous songs ready, so switching is instant. All
+      // three jump the queue of a big mix's lookups; the open song goes in
+      // last, so it ends up first.
       const i = setlist.indexOf(song.id);
-      for (const n of [setlist.songs[i + 1], setlist.songs[i - 1]]) if (n && !fullInfo.has(n.videoId)) lookUp(n.videoId).catch(() => {});
+      for (const n of [setlist.songs[i - 1], setlist.songs[i + 1]]) if (n && !fullInfo.has(n.videoId)) lookUp(n.videoId, { first: true }).catch(() => {});
+      if (!fullInfo.has(song.videoId)) lookUp(song.videoId, { first: true }).then(() => current && current.videoId === song.videoId && drawHeat()).catch(() => {});
     }
     drawHeader();
     drawCut();

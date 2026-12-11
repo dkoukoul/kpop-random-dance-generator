@@ -1209,6 +1209,13 @@ html.theme-fade *::after {
   display: none;
 }
 
+.loading-note {
+  margin: 0;
+  padding: 2px 2px 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .warn {
   display: flex;
   align-items: center;

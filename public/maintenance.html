@@ -4,25 +4,57 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Back Soon | K-Pop Random Dance Generator</title>
-    <meta name="description" content="The K-Pop Random Dance Generator is getting a big update and will be back within a few days." />
+    <meta name="description" content="The K-Pop Random Dance Generator is down for a quick fix. We'll be back soon." />
     <meta name="robots" content="noindex" />
+    <meta name="theme-color" content="#15171d" />
     <link rel="icon" href="/favicon.ico" sizes="48x48" />
     <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
     <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png" />
+    <!-- Same saved theme as the studio (Dark is the default). /css is not served during maintenance, so styles are inline. -->
+    <script>
+      try {
+        const t = localStorage.getItem("kpopgen:theme");
+        if (t === "light" || t === "itsme") document.documentElement.dataset.theme = "light";
+      } catch (e) {}
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;700&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@700&family=Space+Grotesk:wght@400;700&display=swap" rel="stylesheet" />
     <style>
       :root {
-        --primary: #a855f7;
-        --secondary: #ec4899;
-        --bg-dark: #0f0f1a;
-        --bg-card: rgba(30, 30, 50, 0.8);
-        --text-primary: #f8fafc;
-        --text-secondary: #94a3b8;
-        --border-color: rgba(168, 85, 247, 0.3);
-        --gradient-primary: linear-gradient(135deg, #a855f7 0%, #ec4899 100%);
-        --gradient-bg: linear-gradient(180deg, #0f0f1a 0%, #1a1a2e 50%, #16213e 100%);
+        color-scheme: dark;
+        --bg: #0b0c10;
+        --panel: #15171d;
+        --line: #2a2e38;
+        --lineStrong: #6b7385;
+        --text: #eef0f4;
+        --muted: #9aa3b2;
+        --accent: #ff3d8b;
+        --accentText: #0b0c10;
+        --accentInk: #ff7ab0;
+        --cyan: #2de2e6;
+        --focus: #2de2e6;
+        --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+        --glowSm: 0 0 6px rgba(255, 61, 139, 0.8);
+        --sans: "Space Grotesk", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      }
+
+      :root[data-theme="light"] {
+        color-scheme: light;
+        --bg: #eef0f4;
+        --panel: #ffffff;
+        --line: #d9dde5;
+        --lineStrong: #868e9c;
+        --text: #14161c;
+        --muted: #5b6472;
+        --accent: #e0136b;
+        --accentText: #ffffff;
+        --accentInk: #c2185b;
+        --cyan: #0b7c82;
+        --focus: #0a7278;
+        --shadow: 0 12px 32px rgba(20, 22, 28, 0.18);
+        --glowSm: none;
       }
 
       * {
@@ -36,92 +68,159 @@
         align-items: center;
         justify-content: center;
         padding: 24px 16px;
-        font-family: "Outfit", system-ui, -apple-system, "Segoe UI", sans-serif;
-        color: var(--text-primary);
-        background: var(--bg-dark);
-        background-image: var(--gradient-bg);
+        font-family: var(--sans);
+        color: var(--text);
+        background: var(--bg);
         line-height: 1.5;
       }
 
       main {
         width: 100%;
-        max-width: 480px;
-        padding: 40px 28px;
-        text-align: center;
-        background: var(--bg-card);
-        border: 1px solid var(--border-color);
-        border-radius: 16px;
+        max-width: 440px;
+        padding: 32px 24px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        box-shadow: var(--shadow);
       }
 
       .brand {
-        margin: 0 0 24px;
-        font-size: 0.95rem;
-        font-weight: 600;
-        letter-spacing: 0.02em;
-        color: var(--text-secondary);
-      }
-
-      .icon {
-        font-size: 2.5rem;
-        line-height: 1;
-        margin-bottom: 12px;
-      }
-
-      h1 {
-        margin: 0 0 12px;
-        font-size: clamp(1.5rem, 6vw, 2rem);
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin: 0 0 28px;
+        font-size: 15px;
         font-weight: 700;
-        background: var(--gradient-primary);
-        -webkit-background-clip: text;
-        background-clip: text;
-        color: transparent;
+        letter-spacing: -0.01em;
       }
 
-      p {
-        margin: 0 0 12px;
-        color: var(--text-secondary);
+      .brand svg {
+        flex: none;
       }
 
-      .eta {
-        color: var(--text-primary);
-        font-weight: 600;
-      }
-
-      .kofi {
+      .status {
         display: inline-flex;
         align-items: center;
         gap: 8px;
+        margin: 0 0 12px;
+        font-family: var(--mono);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        color: var(--accentInk);
+      }
+
+      .status .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--accent);
+        box-shadow: var(--glowSm);
+        animation: pulse 1.6s ease-in-out infinite;
+      }
+
+      @keyframes pulse {
+        50% {
+          opacity: 0.35;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .status .dot {
+          animation: none;
+        }
+      }
+
+      h1 {
+        margin: 0 0 10px;
+        font-size: clamp(26px, 7vw, 32px);
+        font-weight: 700;
+        line-height: 1.15;
+        letter-spacing: -0.02em;
+      }
+
+      p {
+        margin: 0 0 10px;
+        color: var(--muted);
+      }
+
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin-top: 24px;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
         min-height: 44px;
-        margin-top: 16px;
-        padding: 10px 20px;
-        border: 1px solid var(--border-color);
-        border-radius: 999px;
-        color: var(--text-primary);
+        padding: 0 16px;
+        border-radius: 6px;
+        border: 1px solid var(--lineStrong);
+        background: transparent;
+        color: var(--text);
+        font: inherit;
+        font-size: 14px;
+        font-weight: 700;
         text-decoration: none;
-        font-weight: 600;
       }
 
-      .kofi:hover {
-        border-color: var(--secondary);
+      .btn:hover {
+        border-color: var(--muted);
       }
 
-      .kofi:focus-visible {
-        outline: 3px solid var(--primary);
-        outline-offset: 3px;
+      .btn-outline {
+        border-color: var(--accent);
+        color: var(--accentInk);
+      }
+
+      .btn-outline:hover {
+        border-color: var(--accent);
+        background: color-mix(in srgb, var(--accent) 10%, transparent);
+      }
+
+      .btn:focus-visible {
+        outline: 2px solid var(--focus);
+        outline-offset: 2px;
+      }
+
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+      }
+
+      @media (max-width: 400px) {
+        .actions .btn {
+          flex: 1 1 100%;
+        }
       }
     </style>
   </head>
   <body>
     <main>
-      <p class="brand">K-Pop Random Dance Generator</p>
-      <div class="icon" aria-hidden="true">🛠️</div>
-      <h1>We're upgrading the stage</h1>
-      <p>The site is getting some big updates.</p>
-      <p class="eta">Back within a few days.</p>
-      <p>The mix generator will stay free, like always.</p>
-      <a class="kofi" href="https://ko-fi.com/dimitrisk80" target="_blank" rel="noopener">
-        <span aria-hidden="true">☕</span> Buy me a Coffee
-      </a>
+      <p class="brand">
+        <svg width="28" height="28" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="var(--accent)"></rect><g transform="translate(32 32) scale(0.6) translate(-52.5 -46)" fill="var(--accentText)" stroke="var(--accentText)" stroke-linecap="round" stroke-linejoin="round"><circle cx="43.8" cy="10.5" r="5.2" stroke="none"></circle><circle cx="56.2" cy="10.5" r="5.2" stroke="none"></circle><ellipse cx="50" cy="20.5" rx="7.6" ry="8.6" stroke="none"></ellipse><path d="M46.5 26 L53.5 26 L54 34 L46 34 Z" stroke="none"></path><path d="M39 35 Q50 32 61 35 L59 46 Q57 51 57 56 L44 56 Q44 51 41 46 Z" stroke-width="2"></path><path d="M43.5 55 L57.5 55 L69 74 Q50 79 31 76 Z" stroke-width="2"></path><path d="M58 37 L66 23 L74 7" fill="none" stroke-width="7.5"></path><path d="M42 37 L30 46 L44 54" fill="none" stroke-width="7"></path><path d="M45 72 L44 90" fill="none" stroke-width="9"></path><path d="M56 72 L64 88" fill="none" stroke-width="8.5"></path></g></svg>
+        K-Pop Random Dance Generator
+      </p>
+      <p class="status"><span class="dot" aria-hidden="true"></span>QUICK FIX IN PROGRESS</p>
+      <h1>We'll be back soon</h1>
+      <p>We're doing a short server fix. Please check again a little later.</p>
+      <p>Your saved draft is safe in this browser, and the mix generator stays free, like always.</p>
+      <div class="actions">
+        <a class="btn" href="/">Check again</a>
+        <a class="btn btn-outline" href="https://ko-fi.com/dimitrisk80" target="_blank" rel="noopener">
+          Support on Ko-fi<span class="sr-only"> (opens in a new tab)</span>
+        </a>
+      </div>
     </main>
   </body>
 </html>

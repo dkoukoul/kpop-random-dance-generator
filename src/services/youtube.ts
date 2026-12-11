@@ -1,6 +1,8 @@
 import { watchdog, isBotCheckError } from './watchdog';
 import { spawn } from 'child_process';
 import { unlink } from 'fs/promises';
+import { AbortedError, LOOKUP_TIMEOUT_MS, QueueFullError, onLookupBusy, ytdlpLimiter } from './ytdlp-limiter';
+import { ProcessTimeoutError, runProcess } from './ytdlp-process';
 import type { VideoInfo } from '../types';
 
 // Get yt-dlp path from environment, fallback to 'yt-dlp'
@@ -36,173 +38,202 @@ export function resampleHeatmap(raw: unknown, duration: number, points = HEATMAP
   return out;
 }
 
+onLookupBusy(() => watchdog.lookupBusy());
+
+// A failed lookup is remembered for a while so the same broken video isn't
+// tried again every second. A video that is gone stays gone; a timeout, bot
+// check or 403 may clear soon (e.g. after a yt-dlp update), so it is kept
+// only briefly.
+const PERMANENT_FAILURE_TTL_SECONDS = 10 * 60;
+const TRANSIENT_FAILURE_TTL_SECONDS = 2 * 60;
+
+export function failureTtlSeconds(message: string): number {
+  if (isTransientYoutubeError(message) || isClientBlockedError(message) || isBotCheckError(message)) {
+    return TRANSIENT_FAILURE_TTL_SECONDS;
+  }
+  return /unavailable|private video|removed|terminated|not available|does not exist|members.only/i.test(message)
+    ? PERMANENT_FAILURE_TTL_SECONDS
+    : TRANSIENT_FAILURE_TTL_SECONDS;
+}
+
+/** One log line when a yt-dlp run is killed, with how busy the limiter is. */
+function logKill(what: string, error: unknown): void {
+  if (error instanceof ProcessTimeoutError) {
+    console.warn(`⌛ yt-dlp ${what} timed out after ${error.seconds}s; killed it and its helpers. ${ytdlpLimiter.describe()}`);
+  } else if (error instanceof AbortedError) {
+    console.log(`🔌 Client left; stopped yt-dlp ${what}. ${ytdlpLimiter.describe()}`);
+  }
+}
+
 /**
  * Video information via yt-dlp --dump-json, cached per video ID.
  * Callers pass a validated YouTube watch URL (see youtube-url.ts).
+ *
+ * Runs through the yt-dlp limiter; requests for the same video at the same
+ * time share one run. `signal` is the caller's (the browser request's): when
+ * every caller has gone, the run is dropped or killed.
+ * Throws QueueFullError when the server is too busy, AbortedError when the
+ * caller left.
  */
-export async function getVideoInfo(url: string): Promise<VideoInfo> {
+export async function getVideoInfo(url: string, signal?: AbortSignal): Promise<VideoInfo> {
   const videoId = youtubeVideoId(url);
   const cacheKey = videoId ? `info:${videoId}` : null;
   const cached = cacheKey ? getCache<VideoInfo>(cacheKey) : null;
   if (cached) return cached;
+  const failKey = videoId ? `info-fail:${videoId}` : null;
+  const failed = failKey ? getCache<{ error: string }>(failKey) : null;
+  if (failed) throw new Error(`Failed to fetch video info: ${failed.error}`);
 
-  console.log(`🔍 [Bun.spawn] Fetching info for: ${url}`);
-  try {
-    // Use minimal flags to avoid format selection issues
-    const proc = Bun.spawn([
-      YTDLP_PATH,
-      '--dump-json',
-      '--no-download',
-      '--skip-download', 
-      '--no-playlist',
-      '--no-check-certificate',
-      // `--` stops option parsing, so a "URL" like `--update-to=...` can't be
-      // smuggled in as a yt-dlp option.
-      '--',
-      url
-    ], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-
-    const stdoutText = await new Response(proc.stdout).text();
-    const stderrText = await new Response(proc.stderr).text();
-    const exitCode = await proc.exited;
-
-    console.log(`📥 yt-dlp info exited with code ${exitCode}`);
-    if (stderrText.trim()) {
-      console.log(`⚠️ stderr: ${stderrText}`);
-    }
-
-    // Handle case where yt-dlp returns empty output or fails
-    if (!stdoutText.trim()) {
-      console.error('❌ Empty response from yt-dlp');
-      if (exitCode !== 0) {
-        console.error(`❌ yt-dlp info failed (exit ${exitCode}): ${stderrText}`);
-        throw new Error(`yt-dlp failed with exit code ${exitCode}: ${stderrText}`);
-      }
-      throw new Error('No video info returned - yt-dlp produced empty output');
-    }
-
-    // Even with non-zero exit code, try to parse if we have output
-    let info;
+  return ytdlpLimiter.shared(`info:${videoId ?? url}`, 'lookup', async (runSignal) => {
     try {
-      info = JSON.parse(stdoutText);
-    } catch (parseError) {
-      console.error('❌ Failed to parse JSON response:', parseError);
-      console.error('Raw stdout:', stdoutText);
-      throw new Error('Invalid JSON response from yt-dlp');
+      return await fetchVideoInfo(url, videoId, runSignal);
+    } catch (e) {
+      logKill(`info lookup for ${url}`, e);
+      if (e instanceof AbortedError) throw e;
+      const errorMessage = e instanceof Error ? e.message : String(e);
+      if (failKey) setCache(failKey, { error: errorMessage }, failureTtlSeconds(errorMessage));
+      watchdog.youtubeError(errorMessage);
+      console.error('❌ Failed to fetch/parse video info:', errorMessage);
+      throw new Error(`Failed to fetch video info: ${errorMessage}`);
     }
-    
-    // In flat-playlist mode, individual thumbnails might be in thumbnails array
-    let thumbnailUrl = info.thumbnail || '';
-    if (!thumbnailUrl && info.thumbnails && info.thumbnails.length > 0) {
-      // Pick the last one (usually highest quality)
-      thumbnailUrl = info.thumbnails[info.thumbnails.length - 1].url;
-    }
-
-    const duration = info.duration || 0;
-    const result: VideoInfo = {
-      title: info.title || 'Unknown Title',
-      duration,
-      thumbnail: thumbnailUrl,
-      channel: info.channel || info.uploader || 'Unknown',
-      id: info.id || videoId || undefined,
-      heatmap: resampleHeatmap(info.heatmap, duration),
-    };
-    // Only a clean, complete answer is kept for a week; a degraded one
-    // (YouTube half-broken, yt-dlp exiting non-zero) is tried again next time.
-    if (cacheKey && exitCode === 0 && duration > 0) setCache(cacheKey, result, INFO_TTL_SECONDS);
-    return result;
-  } catch (e) {
-    const errorMessage = e instanceof Error ? e.message : String(e);
-    watchdog.youtubeError(errorMessage);
-    console.error('❌ Failed to fetch/parse video info:', errorMessage);
-    console.error('Full error:', e);
-    throw new Error(`Failed to fetch video info: ${errorMessage}`);
-  }
+  }, signal);
 }
 
-export async function searchVideos(query: string, limit: number = 20): Promise<VideoInfo[]> {
+async function fetchVideoInfo(url: string, videoId: string | null, signal: AbortSignal): Promise<VideoInfo> {
+  console.log(`🔍 Fetching info for: ${url}`);
+  const { stdout: stdoutText, stderr: stderrText, code: exitCode } = await runProcess(YTDLP_PATH, [
+    '--dump-json',
+    '--no-download',
+    '--skip-download',
+    '--no-playlist',
+    '--no-check-certificate',
+    // `--` stops option parsing, so a "URL" like `--update-to=...` can't be
+    // smuggled in as a yt-dlp option.
+    '--',
+    url,
+  ], { timeoutMs: LOOKUP_TIMEOUT_MS, signal });
+
+  console.log(`📥 yt-dlp info exited with code ${exitCode}`);
+  if (stderrText.trim()) {
+    console.log(`⚠️ stderr: ${stderrText}`);
+  }
+
+  // Handle case where yt-dlp returns empty output or fails
+  if (!stdoutText.trim()) {
+    if (exitCode !== 0) {
+      throw new Error(`yt-dlp failed with exit code ${exitCode}: ${stderrText}`);
+    }
+    throw new Error('No video info returned - yt-dlp produced empty output');
+  }
+
+  // Even with non-zero exit code, try to parse if we have output
+  let info;
+  try {
+    info = JSON.parse(stdoutText);
+  } catch {
+    console.error('Raw stdout:', stdoutText.slice(0, 500));
+    throw new Error('Invalid JSON response from yt-dlp');
+  }
+
+  let thumbnailUrl = info.thumbnail || '';
+  if (!thumbnailUrl && info.thumbnails && info.thumbnails.length > 0) {
+    // Pick the last one (usually highest quality)
+    thumbnailUrl = info.thumbnails[info.thumbnails.length - 1].url;
+  }
+
+  const duration = info.duration || 0;
+  const result: VideoInfo = {
+    title: info.title || 'Unknown Title',
+    duration,
+    thumbnail: thumbnailUrl,
+    channel: info.channel || info.uploader || 'Unknown',
+    id: info.id || videoId || undefined,
+    heatmap: resampleHeatmap(info.heatmap, duration),
+  };
+  // Only a clean, complete answer is kept for a week; a degraded one
+  // (YouTube half-broken, yt-dlp exiting non-zero) is tried again next time.
+  if (videoId && exitCode === 0 && duration > 0) setCache(`info:${videoId}`, result, INFO_TTL_SECONDS);
+  return result;
+}
+
+/** YouTube search through yt-dlp, cached 24 h. Same limiter rules as getVideoInfo. */
+export async function searchVideos(query: string, limit: number = 20, signal?: AbortSignal): Promise<VideoInfo[]> {
   // "BTS " and "bts" are the same search.
   const cacheKey = `search:${query.trim().toLowerCase()}:${limit}`;
   const cached = getCache<VideoInfo[]>(cacheKey);
-  
   if (cached) {
     console.log(`🎯 Cache hit for search: "${query}"`);
     return cached;
   }
 
-  console.log(`🔍 [Bun.spawn] Searching YouTube: "${query}" (limit: ${limit})`);
-  
-  try {
-    const proc = Bun.spawn([
-      YTDLP_PATH,
-      `ytsearch${limit}:${query}`,
-      '--dump-json',
-      '--no-download',
-      '--skip-download',
-      '--ignore-errors',
-      '--no-check-certificate',
-      '--no-playlist',
-      '--flat-playlist',
-      '--no-warnings',
-      '--quiet',
-    ], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-
-    const stdoutText = await new Response(proc.stdout).text();
-    const stderrText = await new Response(proc.stderr).text();
-    const exitCode = await proc.exited;
-
-    console.log(`📥 yt-dlp search exited with code ${exitCode}`);
-
-    if (stdoutText.trim() === '') {
-      if (exitCode !== 0) {
-        console.error(`❌ yt-dlp search failed (exit ${exitCode}): ${stderrText}`);
-        throw new Error(`yt-dlp search failed: ${stderrText}`);
-      }
-      return [];
+  return ytdlpLimiter.shared(cacheKey, 'lookup', async (runSignal) => {
+    try {
+      return await runSearch(query, limit, cacheKey, runSignal);
+    } catch (error) {
+      logKill(`search "${query}"`, error);
+      if (error instanceof AbortedError) throw error;
+      watchdog.youtubeError(error instanceof Error ? error.message : String(error));
+      console.error('❌ yt-dlp search error:', error instanceof Error ? error.message : error);
+      throw error;
     }
-
-    const lines = stdoutText.trim().split('\n');
-    console.log(`✅ Found ${lines.length} search results`);
-
-    const results = lines.map(line => {
-      try {
-        const info = JSON.parse(line);
-        
-        let thumbnailUrl = info.thumbnail || '';
-        if (!thumbnailUrl && info.thumbnails && info.thumbnails.length > 0) {
-          thumbnailUrl = info.thumbnails[info.thumbnails.length - 1].url;
-        }
-
-        return {
-          title: info.title || 'Unknown Title',
-          duration: info.duration || 0,
-          thumbnail: thumbnailUrl,
-          channel: info.channel || info.uploader || 'Unknown',
-          url: info.webpage_url || info.url || (info.id ? `https://www.youtube.com/watch?v=${info.id}` : '')
-        };
-      } catch (e) {
-        console.error('⚠️ Failed to parse a search result line:', e);
-        return null;
-      }
-    }).filter(item => item !== null) as VideoInfo[];
-
-    // Cache results for 24 hours
-    setCache(cacheKey, results, 24 * 60 * 60);
-    
-    return results;
-
-  } catch (error) {
-    watchdog.youtubeError(error instanceof Error ? error.message : String(error));
-    console.error('❌ Bun.spawn search error:', error);
-    throw error;
-  }
+  }, signal);
 }
+
+async function runSearch(query: string, limit: number, cacheKey: string, signal: AbortSignal): Promise<VideoInfo[]> {
+  console.log(`🔍 Searching YouTube: "${query}" (limit: ${limit})`);
+  const { stdout: stdoutText, stderr: stderrText, code: exitCode } = await runProcess(YTDLP_PATH, [
+    `ytsearch${limit}:${query}`,
+    '--dump-json',
+    '--no-download',
+    '--skip-download',
+    '--ignore-errors',
+    '--no-check-certificate',
+    '--no-playlist',
+    '--flat-playlist',
+    '--no-warnings',
+    '--quiet',
+  ], { timeoutMs: LOOKUP_TIMEOUT_MS, signal });
+
+  console.log(`📥 yt-dlp search exited with code ${exitCode}`);
+
+  if (stdoutText.trim() === '') {
+    if (exitCode !== 0) {
+      throw new Error(`yt-dlp search failed: ${stderrText}`);
+    }
+    return [];
+  }
+
+  const lines = stdoutText.trim().split('\n');
+  console.log(`✅ Found ${lines.length} search results`);
+
+  const results = lines.map(line => {
+    try {
+      const info = JSON.parse(line);
+
+      let thumbnailUrl = info.thumbnail || '';
+      if (!thumbnailUrl && info.thumbnails && info.thumbnails.length > 0) {
+        thumbnailUrl = info.thumbnails[info.thumbnails.length - 1].url;
+      }
+
+      return {
+        title: info.title || 'Unknown Title',
+        duration: info.duration || 0,
+        thumbnail: thumbnailUrl,
+        channel: info.channel || info.uploader || 'Unknown',
+        url: info.webpage_url || info.url || (info.id ? `https://www.youtube.com/watch?v=${info.id}` : '')
+      };
+    } catch (e) {
+      console.error('⚠️ Failed to parse a search result line:', e);
+      return null;
+    }
+  }).filter(item => item !== null) as VideoInfo[];
+
+  // Cache results for 24 hours
+  setCache(cacheKey, results, 24 * 60 * 60);
+  return results;
+}
+
+export { QueueFullError, AbortedError };
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -275,7 +306,7 @@ export async function downloadSegment(
   // Once YouTube has bot-checked this song, that is the real reason it
   // failed, even if a fallback client then fails differently.
   let botError: Error | null = null;
-  const deadline = Date.now() + SEGMENT_BUDGET_MS;
+  let deadline = Date.now() + SEGMENT_BUDGET_MS;
 
   for (const playerClient of PLAYER_CLIENT_FALLBACKS) {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -285,7 +316,13 @@ export async function downloadSegment(
       }
 
       try {
-        await attemptDownloadSegment(url, startTime, endTime, outputPath, playerClient);
+        // Time spent waiting for a free yt-dlp slot isn't this song's fault,
+        // so it doesn't count against its budget.
+        const queuedAt = Date.now();
+        await ytdlpLimiter.run('download', () => {
+          deadline += Date.now() - queuedAt;
+          return attemptDownloadSegment(url, startTime, endTime, outputPath, playerClient);
+        });
         if (playerClient) {
           console.log(`✅ Downloaded ${url} using fallback player client "${playerClient}"`);
         }
@@ -324,85 +361,57 @@ export async function downloadSegment(
   throw botError ?? lastError;
 }
 
-function attemptDownloadSegment(
+async function attemptDownloadSegment(
   url: string,
   startTime: string,
   endTime: string,
   outputPath: string,
   playerClient: string | null = null
 ): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const sectionArg = `*${startTime}-${endTime}`;
+  const sectionArg = `*${startTime}-${endTime}`;
 
-    const args = [
-      '--download-sections', sectionArg,
-      '-x',                    // Extract audio
-      '--audio-format', 'mp3', // Convert to MP3
-      '-o', outputPath,        // Output path
-      '--no-playlist',         // Don't download playlists
-      '--quiet',               // Less output
-      '--no-warnings',
-      // Let yt-dlp absorb brief network/CDN hiccups before we fall back
-      '--retries', '3',
-      '--fragment-retries', '3',
-      '--extractor-retries', '2',
-      '--socket-timeout', '30',
-    ];
+  const args = [
+    '--download-sections', sectionArg,
+    '-x',                    // Extract audio
+    '--audio-format', 'mp3', // Convert to MP3
+    '-o', outputPath,        // Output path
+    '--no-playlist',         // Don't download playlists
+    '--quiet',               // Less output
+    '--no-warnings',
+    // Let yt-dlp absorb brief network/CDN hiccups before we fall back
+    '--retries', '3',
+    '--fragment-retries', '3',
+    '--extractor-retries', '2',
+    '--socket-timeout', '30',
+  ];
 
-    if (playerClient) {
-      args.push('--extractor-args', `youtube:player_client=${playerClient}`);
-    }
+  if (playerClient) {
+    args.push('--extractor-args', `youtube:player_client=${playerClient}`);
+  }
 
-    // `--` stops option parsing, so a user-supplied URL can never be read as a yt-dlp option.
-    args.push('--', url);
+  // `--` stops option parsing, so a user-supplied URL can never be read as a yt-dlp option.
+  args.push('--', url);
 
-    console.log(`Downloading segment: ${startTime} - ${endTime} from ${url}${playerClient ? ` [client: ${playerClient}]` : ''}`);
+  console.log(`Downloading segment: ${startTime} - ${endTime} from ${url}${playerClient ? ` [client: ${playerClient}]` : ''}`);
 
-    const process = spawn(YTDLP_PATH, args);
+  let result;
+  try {
+    // On timeout the whole process group goes: yt-dlp, its deno helper and ffmpeg.
+    result = await runProcess(YTDLP_PATH, args, { timeoutMs: DOWNLOAD_TIMEOUT_MS });
+  } catch (error) {
+    logKill(`download of ${url}`, error);
+    throw error;
+  }
+  if (result.code !== 0) {
+    throw new Error(`yt-dlp download failed: ${result.stderr}`);
+  }
 
-    let stderr = '';
-    let settled = false;
-
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fn();
-    };
-
-    const timer = setTimeout(() => {
-      process.kill('SIGKILL');
-      finish(() => reject(new Error(`yt-dlp download timed out after ${DOWNLOAD_TIMEOUT_MS / 1000}s`)));
-    }, DOWNLOAD_TIMEOUT_MS);
-
-    process.stderr.on('data', (data) => {
-      stderr += data.toString();
-    });
-
-    // Without this, a spawn failure (missing binary, EACCES) would leave the
-    // promise pending forever and hang the job.
-    process.on('error', (err) => {
-      finish(() => reject(new Error(`Failed to run yt-dlp: ${err.message}`)));
-    });
-
-    process.on('close', async (code) => {
-      if (settled) return;
-
-      if (code !== 0) {
-        finish(() => reject(new Error(`yt-dlp download failed: ${stderr}`)));
-        return;
-      }
-
-      // Trim excess duration caused by container cue-point rounding
-      try {
-        await trimSegmentToExactDuration(outputPath, startTime, endTime);
-      } catch (err) {
-        console.warn(`Failed to trim segment ${outputPath}:`, err);
-      }
-
-      finish(resolve);
-    });
-  });
+  // Trim excess duration caused by container cue-point rounding
+  try {
+    await trimSegmentToExactDuration(outputPath, startTime, endTime);
+  } catch (err) {
+    console.warn(`Failed to trim segment ${outputPath}:`, err);
+  }
 }
 
 /**
@@ -432,6 +441,8 @@ async function trimSegmentToExactDuration(
       output += data.toString();
     });
     
+    // A spawn failure must settle too: this runs inside a yt-dlp limiter slot.
+    probe.on('error', reject);
     probe.on('close', (code) => {
       if (code !== 0) {
         reject(new Error(`ffprobe failed with code ${code}`));
@@ -468,6 +479,7 @@ async function trimSegmentToExactDuration(
         stderr += data.toString();
       });
       
+      trimProcess.on('error', reject);
       trimProcess.on('close', async (trimCode) => {
         if (trimCode !== 0) {
           reject(new Error(`ffmpeg trim failed: ${stderr}`));

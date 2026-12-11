@@ -11,7 +11,7 @@ if (!process.env.FAKE_YTDLP_STATE) {
 // in this dir; tests/setup.ts creates it.
 const state = (file: string) => join(process.env.FAKE_YTDLP_STATE!, file);
 
-const SETTINGS = ['calls.log', 'next-version', 'stdout', 'stderr', 'exit', 'update-fail', 'sleep'];
+const SETTINGS = ['calls.log', 'next-version', 'stdout', 'stderr', 'exit', 'update-fail', 'sleep', 'lookup-sleep', 'children.log'];
 
 /** Each line is the argument list of one fake yt-dlp invocation. */
 export function ytdlpCalls(): string[] {
@@ -32,6 +32,31 @@ export function fakeYtdlpOutput(stdout: string, opts: { stderr?: string; exitCod
   writeFileSync(state('stdout'), stdout);
   if (opts.stderr) writeFileSync(state('stderr'), opts.stderr);
   if (opts.exitCode !== undefined) writeFileSync(state('exit'), String(opts.exitCode));
+}
+
+/** Make every info/search call take `seconds`, in a child `sleep` process. */
+export function fakeYtdlpSlowLookups(seconds: number): void {
+  writeFileSync(state('lookup-sleep'), String(seconds));
+}
+
+/** [yt-dlp PID, its `sleep` child's PID] for each slow lookup started. */
+export function fakeYtdlpChildren(): [number, number][] {
+  try {
+    return readFileSync(state('children.log'), 'utf-8').trim().split('\n').filter(Boolean)
+      .map((l) => l.split(' ').map(Number) as [number, number]);
+  } catch {
+    return [];
+  }
+}
+
+/** True while a process with this PID exists. */
+export function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function setFakeYtdlpVersion(version: string, next?: string): void {

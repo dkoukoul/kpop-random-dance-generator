@@ -9,6 +9,9 @@ import { el, clock, pad2 } from "./util.js";
 import { cutLength, findDuplicates, generateProblem, runtime, thumbUrl } from "./setlist.js";
 import { countdown, fadeOut } from "./mix-options.js";
 
+// Songs still loading before the "Loading song details…" line shows.
+const LOADING_NOTE_MIN = 10;
+
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /**
@@ -212,6 +215,7 @@ export function initSetlistView({ setlist, onRemove, onRetry, onShuffle, onClear
           }),
         ),
       ),
+      ...loadingNote(songs),
     );
 
     empty.hidden = songs.length > 0;
@@ -228,6 +232,17 @@ export function initSetlistView({ setlist, onRemove, onRetry, onShuffle, onClear
 
     placeHighlight();
     if (before && !reducedMotion()) slide(before, flip);
+  }
+
+  /**
+   * A big mix's songs load a couple at a time (the server can only look up a
+   * few videos at once), so rows near the bottom say "Loading…" for a while.
+   * One quiet line says it's on its way, and that it doesn't hold anything up.
+   */
+  function loadingNote(songs) {
+    const waiting = songs.filter((s) => !s.info && !s.loadError).length;
+    if (waiting < LOADING_NOTE_MIN) return [];
+    return [el("p", { class: "loading-note mono", text: `Loading song details… ${songs.length - waiting} of ${songs.length}. You can already generate.` })];
   }
 
   /** RUNTIME counts to the new total. */

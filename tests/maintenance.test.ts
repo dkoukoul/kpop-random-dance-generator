@@ -24,7 +24,7 @@ describe('maintenance mode', () => {
       const res = await app.request(path);
       expect(res.status).toBe(503);
       expect(res.headers.get('Retry-After')).toBe('3600');
-      expect(await res.text()).toContain("We're upgrading the stage");
+      expect(await res.text()).toContain("We'll be back soon");
     }
   });
 

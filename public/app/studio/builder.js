@@ -3,7 +3,7 @@
  * cut, autosave, the Project menu and ready-made mixes from group pages.
  */
 import { el, store } from "./util.js";
-import { request } from "./api.js";
+import { createPool, request, requestPatiently } from "./api.js";
 import { toast, announce, trackEvent } from "./ui.js";
 import { createSetlist, DEFAULT_CUT, identifyGroup, newId, watchUrl } from "./setlist.js";
 import {
@@ -35,10 +35,30 @@ export function initBuilder() {
 
   const groupFor = (title, channel) => identifyGroup(title, channel, bands);
 
-  /** Video info (title, length, thumbnail, replay curve), once per video. */
-  function lookUp(videoId) {
-    if (!lookups.has(videoId)) {
-      const p = request(`/api/youtube/info?url=${encodeURIComponent(watchUrl(videoId))}`, { timeoutMs: 30000 })
+  // Each lookup runs yt-dlp on the server, which can only run a few at once
+  // for everybody: a 110-song mix once froze it by asking for all at once. So
+  // at most 2 at a time; the next starts when one finishes.
+  const infoPool = createPool(2);
+  const cutPool = createPool(4);
+  const inSetlist = (videoId) => setlist.songs.some((s) => s.videoId === videoId);
+
+  /**
+   * Video info (title, length, thumbnail, replay curve), once per video.
+   * `first` puts it ahead of the songs still waiting (the song open in the
+   * editor), even if it was queued already.
+   */
+  function lookUp(videoId, { first = false } = {}) {
+    if (lookups.has(videoId)) {
+      if (first) infoPool.prioritize(videoId);
+    } else {
+      const fetchInfo = () => {
+        // Removed while it waited its turn: don't ask the server for nothing.
+        if (!inSetlist(videoId)) throw new Error("No longer in the setlist");
+        // While the server is busy (503) the song just keeps "Loading…".
+        // Its own timeout ends a lookup within 45 s, so wait a bit longer.
+        return requestPatiently(`/api/youtube/info?url=${encodeURIComponent(watchUrl(videoId))}`, { timeoutMs: 60000 }, { maxWaitMs: 3 * 60 * 1000, onBusy: () => inSetlist(videoId) });
+      };
+      const p = infoPool.add(videoId, fetchInfo, { first })
         .then((info) => {
           fullInfo.set(videoId, info);
           return info;
@@ -72,16 +92,24 @@ export function initBuilder() {
       setlist.update(id, patch, { type: "info" });
     } catch (error) {
       if (!setlist.find(id)) return;
-      setlist.update(id, { loadError: "Couldn't load this video. It may be private or removed." }, { type: "info" });
+      const loadError = error.status === 503
+        ? "The server is busy right now. Try again in a minute."
+        : "Couldn't load this video. It may be private or removed.";
+      setlist.update(id, { loadError }, { type: "info" });
     }
   }
 
   /** The community's most common cut; applied only to a cut nobody chose yet. */
+  const cutsPending = new Set(); // song ids queued in cutPool
   async function fillPopularCut(id) {
     const song = setlist.find(id);
-    if (!song || song.popularCut) return;
+    if (!song || song.popularCut || cutsPending.has(id)) return;
+    cutsPending.add(id);
     try {
-      const { cut } = await request(`/api/popular-cut?url=${encodeURIComponent(song.youtubeUrl)}`);
+      const { cut } = await cutPool.add(id, () => {
+        if (!setlist.find(id)) return { cut: null };
+        return request(`/api/popular-cut?url=${encodeURIComponent(song.youtubeUrl)}`);
+      });
       const now = setlist.find(id);
       if (!now) return;
       const start = cut ? parseCut(cut.startTime) : null;
@@ -97,6 +125,8 @@ export function initBuilder() {
     } catch {
       // No popular cut then; the song keeps its cut.
       if (setlist.find(id)) setlist.update(id, { popularChecked: true }, { type: "info" });
+    } finally {
+      cutsPending.delete(id);
     }
   }
   const parseCut = (t) => {
@@ -111,14 +141,9 @@ export function initBuilder() {
     if (!song.popularCut && !song.popularChecked) fillPopularCut(id);
   }
 
-  /** Look up what's missing, a few at a time so a 30-song mix doesn't flood the server. */
+  /** Look up what's missing for every song. The pools pace it, in list order. */
   function fillMissing() {
-    setlist.songs.forEach((song, i) => {
-      setTimeout(() => {
-        if (!setlist.find(song.id)) return;
-        fillMissingFor(song.id);
-      }, i * 250);
-    });
+    for (const song of setlist.songs) fillMissingFor(song.id);
   }
 
   /* ===== adding ===== */

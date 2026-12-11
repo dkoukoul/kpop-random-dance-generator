@@ -1,10 +1,10 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { basicAuth } from 'hono/basic-auth';
 import { v4 as uuidv4 } from 'uuid';
 import { join } from 'path';
 import { mkdir, access, stat } from 'fs/promises';
 import type { GenerateRequest, SongSegment, FailedSegment } from '../types';
-import { getVideoInfo, downloadSegment, searchVideos, parseTimeToSeconds } from '../services/youtube';
+import { getVideoInfo, downloadSegment, searchVideos, parseTimeToSeconds, QueueFullError, AbortedError } from '../services/youtube';
 import { generateReport, buildSetlist, songStartTimes } from '../services/report';
 import { concatenateWithCountdown, generateCountdownAudio, cleanupTempFiles, audioDuration, trimToLast, fadeOutEnd } from '../services/audio';
 import { logVisit, logGeneration, getStats, getPopularCut, getTopSongs } from '../services/analytics';
@@ -219,6 +219,19 @@ api.get('/popular-cut', (c) => {
 });
 
 /**
+ * yt-dlp is at its limit (503 + Retry-After, which the studio waits for and
+ * retries), or the browser has gone (nobody reads the answer).
+ */
+function busyResponse(c: Context, error: unknown): Response | null {
+  if (error instanceof QueueFullError) {
+    c.header('Retry-After', String(error.retryAfterSeconds));
+    return c.json({ error: error.message, busy: true }, 503);
+  }
+  if (error instanceof AbortedError) return c.body(null, 503);
+  return null;
+}
+
+/**
  * GET /api/youtube/info?url=...
  * Fetch video metadata from YouTube
  */
@@ -235,10 +248,14 @@ api.get('/youtube/info', async (c) => {
   }
 
   try {
-    const info = await getVideoInfo(watchUrl);
+    // The request's signal fires when the browser disconnects: then the
+    // lookup is dropped from the queue or killed (unless others wait on it).
+    const info = await getVideoInfo(watchUrl, c.req.raw.signal);
     return c.json(info);
   } catch (error) {
-    console.error('Error fetching video info:', error);
+    const busy = busyResponse(c, error);
+    if (busy) return busy;
+    console.error('Error fetching video info:', error instanceof Error ? error.message : error);
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';
     return c.json({ error: `Failed to fetch video info: ${errorMessage}` }, 500);
   }
@@ -275,10 +292,12 @@ api.get('/youtube/search', async (c) => {
   
   try {
     console.log('🌐 Calling searchVideos...');
-    const results = await searchVideos(query);
+    const results = await searchVideos(query, 20, c.req.raw.signal);
     console.log(`✅ Search successful, returning ${results.length} results`);
     return c.json(results);
   } catch (error) {
+    const busy = busyResponse(c, error);
+    if (busy) return busy;
     console.error('❌ Error searching YouTube API route:', error);
     return c.json({ error: 'Failed to search YouTube' }, 500);
   }

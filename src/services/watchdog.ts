@@ -25,6 +25,8 @@ const TICK_MS = 5 * MINUTE;
 // Thresholds, over the last WINDOW_MS.
 export const BOT_CHECKS_TO_ALERT = 5;
 export const FAILED_MIXES_TO_ALERT = 2;
+// Lookups answered "busy" (503) in the window before we tell the owner.
+export const BUSY_LOOKUPS_TO_ALERT = 20;
 export const SONGS_FOR_RATE = 10;
 export const FAILED_SONG_RATE = 0.5;
 
@@ -45,6 +47,7 @@ export function createWatchdog(opts: { send?: Send; now?: () => number } = {}) {
   let botChecks: number[] = [];
   let songs: Event[] = [];
   let mixes: Event[] = [];
+  let busyLookups: number[] = [];
   let jobSource: () => Iterable<[string, JobLike]> = () => [];
   // Problems currently alerted on: kind -> when we last messaged about it.
   const active = new Map<string, number>();
@@ -55,6 +58,7 @@ export function createWatchdog(opts: { send?: Send; now?: () => number } = {}) {
     botChecks = botChecks.filter((t) => t >= since);
     songs = songs.filter((e) => e.at >= since);
     mixes = mixes.filter((e) => e.at >= since);
+    busyLookups = busyLookups.filter((t) => t >= since);
   };
 
   function notify(text: string): Promise<void> {
@@ -107,6 +111,18 @@ export function createWatchdog(opts: { send?: Send; now?: () => number } = {}) {
       await notify(`✅ ${SITE}: downloads are working again.\n${d.stats}`);
     }
 
+    const busySince = active.get('busy');
+    if (busyLookups.length >= BUSY_LOOKUPS_TO_ALERT && (busySince === undefined || t - busySince >= REMINDER_MS)) {
+      active.set('busy', t);
+      await notify(
+        `🚦 ${SITE}: the server is turning song lookups away (${busyLookups.length} "busy" answers in 30 min). ` +
+        'yt-dlp is at its limit of processes at once: YouTube may be slow, or someone is loading a huge mix. ' +
+        'Check the logs: journalctl -u kpop-generator | grep yt-dlp',
+      );
+    } else if (busyLookups.length === 0 && busySince !== undefined) {
+      active.delete('busy');
+    }
+
     for (const [id, job] of jobSource()) {
       if (job.status === 'processing' && t - job.startedAt > STUCK_JOB_MS && !stuckReported.has(id)) {
         stuckReported.add(id);
@@ -120,6 +136,11 @@ export function createWatchdog(opts: { send?: Send; now?: () => number } = {}) {
     youtubeError(message: string) {
       if (!isBotCheckError(message)) return;
       botChecks.push(now());
+      void check();
+    },
+    /** A lookup or search was answered "busy" (503): yt-dlp is at its limit. */
+    lookupBusy() {
+      busyLookups.push(now());
       void check();
     },
     /** A song in a mix finished downloading, or was skipped. */

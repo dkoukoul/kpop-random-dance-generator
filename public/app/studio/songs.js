@@ -3,7 +3,7 @@
  * Adding a song is up to the caller (`onAdd`); this module only finds them.
  */
 import { el, clock } from "./util.js";
-import { request } from "./api.js";
+import { request, requestPatiently } from "./api.js";
 import { isPlaylistLink, looksLikeLink, thumbUrl, watchUrl, youtubeVideoId } from "./setlist.js";
 
 const PAGE = 10; // results shown at a time; the server is asked for 20 once
@@ -135,6 +135,12 @@ export function initSongs({ onAdd, isAdded, onAlready }) {
     more.hidden = true;
     results.setAttribute("aria-busy", "true");
     results.replaceChildren(...skeleton(6));
+    // The server answered "busy" and we're waiting to try again (up to 60 s).
+    const onBusy = () => {
+      if (!current()) return false; // a newer search replaced this one: stop
+      count.textContent = "SERVER IS BUSY, RETRYING…";
+      count.hidden = false;
+    };
 
     try {
       const videoId = youtubeVideoId(query);
@@ -142,10 +148,15 @@ export function initSongs({ onAdd, isAdded, onAlready }) {
         // A pasted YouTube link: that one video, ready to add.
         let info = null;
         try {
-          info = await request(`/api/youtube/info?url=${encodeURIComponent(watchUrl(videoId))}`, { timeoutMs: 30000 });
+          info = await requestPatiently(`/api/youtube/info?url=${encodeURIComponent(watchUrl(videoId))}`, { timeoutMs: 60000 }, { onBusy });
         } catch (error) {
           if (!current()) return;
-          fail(error.status === 400 ? "That's not a YouTube video link." : "Couldn't load this video. It may be private or removed.", () => search(query));
+          fail(
+            error.status === 400 ? "That's not a YouTube video link."
+              : error.status === 503 ? "The server is busy right now. Try again in a minute."
+                : "Couldn't load this video. It may be private or removed.",
+            () => search(query),
+          );
           return;
         }
         if (!current()) return;
@@ -164,7 +175,7 @@ export function initSongs({ onAdd, isAdded, onAlready }) {
         return;
       }
 
-      const list = await request(`/api/youtube/search?q=${encodeURIComponent(query)}`, { timeoutMs: 45000 });
+      const list = await requestPatiently(`/api/youtube/search?q=${encodeURIComponent(query)}`, { timeoutMs: 60000 }, { onBusy });
       if (!current()) return;
       all = (Array.isArray(list) ? list : [])
         .map((r) => ({ videoId: youtubeVideoId(r.url), title: r.title, channel: r.channel, thumbnail: r.thumbnail, duration: r.duration }))
@@ -176,7 +187,13 @@ export function initSongs({ onAdd, isAdded, onAlready }) {
       }
       showResults();
     } catch (error) {
-      if (current()) fail("Search didn't work. YouTube may be slow right now.", () => search(query));
+      if (current()) {
+        fail(
+          error.status === 503 ? "The server is busy right now. Try again in a minute."
+            : "Search didn't work. YouTube may be slow right now.",
+          () => search(query),
+        );
+      }
     } finally {
       if (current()) results.removeAttribute("aria-busy");
     }
